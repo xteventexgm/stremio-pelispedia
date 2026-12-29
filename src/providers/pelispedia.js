@@ -29,6 +29,55 @@ const VIDHIDE_MIRRORS = [
   'vidhidepre.com'
 ];
 
+const VIDHIGH_MIRRORS = [
+  'vidhigh-player.com',
+  'vidhigh-embed.com',
+  'vidhigh-stream.com'
+];
+
+/**
+ * Cifrado AES-128-CBC utilizado por vidhigh-player.com (/api/stream/tracking)
+ */
+class VidhighCrypto {
+  constructor() {
+    this.keyChars = ['𝕊', '𝔼', '𝕮', '𝚁', '𝔼', '𝚃', '𝓚', '𝓔', '𝓨', '𝟙', '𝟚', '𝟛'];
+    this.saltChars = ['🔐', '🗝️', '🔑', '🚪', '🛡️', '⚡'];
+  }
+
+  generateKey() {
+    let e = '';
+    this.keyChars.forEach(ch => {
+      e += ch.codePointAt(0).toString(16);
+    });
+    const dayBucket = Math.floor(Date.now() / 864e5);
+    e += dayBucket.toString(16);
+    return Buffer.from(e.slice(0, 32).padEnd(32, '0'), 'hex');
+  }
+
+  generateIV(hostname = '') {
+    let n = '';
+    this.saltChars.forEach(ch => {
+      n += ch.codePointAt(0).toString(16);
+    });
+    if (hostname) {
+      n += Buffer.from(hostname, 'utf8').toString('hex');
+    }
+    return Buffer.from(n.slice(0, 32).padEnd(32, '0'), 'hex');
+  }
+
+  encrypt(text, hostname = '') {
+    const cipher = crypto.createCipheriv('aes-128-cbc', this.generateKey(), this.generateIV(hostname));
+    return Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]).toString('hex');
+  }
+
+  decrypt(hex, hostname = '') {
+    const decipher = crypto.createDecipheriv('aes-128-cbc', this.generateKey(), this.generateIV(hostname));
+    return Buffer.concat([decipher.update(Buffer.from(hex, 'hex')), decipher.final()]).toString('utf8');
+  }
+}
+
+const vidhighCrypto = new VidhighCrypto();
+
 /**
  * Petición HTTPS con DNS forzado a Cloudflare/Google (bypassea filtros de ISP)
  */
@@ -190,6 +239,104 @@ function unpackDeanEdwards(packed) {
 }
 
 /**
+ * Extrae el enlace HLS (.m3u8 / master.txt) desde Vidhigh (vidhigh-player.com)
+ */
+async function extractVidhighM3U8(embedUrl, hostUrl = '') {
+  let hostname = '';
+  let slug = '';
+  try {
+    const parsed = new URL(embedUrl);
+    hostname = parsed.hostname;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    slug = parts[parts.length - 1] || '';
+  } catch {
+    return null;
+  }
+
+  if (!slug) return null;
+
+  const mirrors = [hostname, ...VIDHIGH_MIRRORS.filter(h => h !== hostname)].filter(Boolean);
+  const workerUrl = process.env.CLOUDFLARE_WORKER_URL;
+
+  for (const mirrorHost of mirrors) {
+    try {
+      const encrypted = vidhighCrypto.encrypt(slug, mirrorHost);
+      const targetUrl = `https://${mirrorHost}/api/stream/tracking?c=${encrypted}&transport=body`;
+
+      let res = null;
+      try {
+        res = await fetch(targetUrl, {
+          headers: {
+            'User-Agent': HEADERS['User-Agent'],
+            'Referer': `https://${mirrorHost}/${slug}`,
+            'Accept': 'application/json, text/plain, */*'
+          },
+          signal: AbortSignal.timeout(5000)
+        });
+      } catch (err) {
+        if (!workerUrl) continue;
+        res = null;
+      }
+
+      if ((!res || res.status >= 400) && workerUrl) {
+        try {
+          const proxyUrl = `${workerUrl.replace(/\/$/, '')}/?url=${encodeURIComponent(targetUrl)}`;
+          res = await fetch(proxyUrl, {
+            headers: {
+              'User-Agent': HEADERS['User-Agent'],
+              'Referer': `https://${mirrorHost}/${slug}`,
+              'Accept': 'application/json, text/plain, */*'
+            },
+            signal: AbortSignal.timeout(6000)
+          });
+        } catch {
+          continue;
+        }
+      }
+
+      if (!res) continue;
+
+      let tracking = res.headers.get('x-tracking');
+      if (!tracking && res.status === 200) {
+        try {
+          const json = await res.json();
+          tracking = json && json.tracking ? json.tracking : null;
+        } catch {}
+      }
+
+      if (tracking) {
+        try {
+          const decrypted = vidhighCrypto.decrypt(tracking, mirrorHost);
+          const data = JSON.parse(decrypted);
+          const rawHls = (data && data.stream && (data.stream.hls || data.stream.hls_alt)) || null;
+          if (rawHls) {
+            console.log(`[PelisPedia Vidhigh] Stream HLS obtenido desde ${mirrorHost}`);
+            return hostUrl ? `${hostUrl}/hls/master.m3u8?url=${encodeURIComponent(rawHls)}` : rawHls;
+          }
+        } catch (err) {
+          console.warn(`[PelisPedia Vidhigh] Error descifrando respuesta de ${mirrorHost}:`, err.message);
+        }
+      }
+
+      // Si el video no existe / no tiene tracking en Vidhigh (204 sin header o 404), no reintentar otros mirrors
+      if ((res.status === 204 && !tracking) || res.status === 404) {
+        break;
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  // Fallback legado: slugs de 12 caracteres alfanuméricos pueden existir aún en mirrors de Vidhide (ej. Victorious)
+  if (/^[a-zA-Z0-9]{12}$/.test(slug)) {
+    console.log(`[PelisPedia Vidhigh] Sin resultado en Vidhigh para "${slug}", intentando fallback legado Vidhide...`);
+    return extractVidhideM3U8(`https://callistanise.com/embed/${slug}`, hostUrl);
+  }
+
+  return null;
+}
+
+/**
  * Extrae el enlace HLS (.m3u8) directo desde Vidhide probando mirrors ultra-rápidos
  */
 async function extractVidhideM3U8(embedUrl, hostUrl = '') {
@@ -293,6 +440,21 @@ async function extractDirectEmbed69Streams(html, hostUrl) {
     ...[...html.matchAll(/data-url=["']([^"']+)["']/g)].map(m => m[1]),
     ...[...html.matchAll(/playServer[^(]*\(['"]([^'"]+)['"]\)/g)].map(m => m[1])
   ];
+
+  const vidhighUrl = serverMatches.find(u => u.includes('vidhigh'));
+  if (vidhighUrl) {
+    console.log(`[PelisPedia] Enlace Vidhigh extraído de embed69: ${vidhighUrl}`);
+    const m3u8 = await extractVidhighM3U8(vidhighUrl, hostUrl);
+    if (m3u8) {
+      return [{
+        name: 'PelisPedia',
+        title: `[PelisPedia] Español Latino\nVidhigh • ⚡ HLS HD Directo`,
+        url: m3u8,
+        behaviorHints: { notWebReady: false }
+      }];
+    }
+  }
+
   const vidhideUrl = serverMatches.find(u => u.includes('vidhide') || u.includes('streamhide') || u.includes('morencius') || u.includes('callistanise'));
   if (vidhideUrl) {
     console.log(`[PelisPedia] Enlace Vidhide extraído de embed69: ${vidhideUrl}`);
@@ -383,23 +545,46 @@ async function getStreams({ type, imdbId, title, year, season, episode }, hostUr
       const langText = LANG_MAP[group.video_language] || group.video_language || 'Español';
       const embeds = group.sortedEmbeds || [];
 
-      // Buscar Vidhide
+      const vidhighEmbed = embeds.find(e => e.servername === 'vidhigh');
       const vidhideEmbed = embeds.find(e => e.servername === 'vidhide');
-      if (vidhideEmbed) {
-        const vidhideUrl = decryptAES(vidhideEmbed.link, aesKey);
-        if (vidhideUrl) {
+
+      if (vidhighEmbed || vidhideEmbed) {
+        const vidhighUrl = vidhighEmbed ? decryptAES(vidhighEmbed.link, aesKey) : null;
+        const vidhideUrl = vidhideEmbed ? decryptAES(vidhideEmbed.link, aesKey) : null;
+
+        if (vidhighUrl || vidhideUrl) {
           streamPromises.push(
-            extractVidhideM3U8(vidhideUrl, hostUrl).then(m3u8 => {
-              if (!m3u8) return null;
-              return {
-                name: 'PelisPedia',
-                title: `[PelisPedia] ${langText}\nVidhide • ⚡ HLS CDN Directo`,
-                url: m3u8,
-                behaviorHints: {
-                  notWebReady: false
+            (async () => {
+              if (vidhighUrl) {
+                const m3u8 = await extractVidhighM3U8(vidhighUrl, hostUrl).catch(() => null);
+                if (m3u8) {
+                  return {
+                    name: 'PelisPedia',
+                    title: `[PelisPedia] ${langText}\nVidhigh • ⚡ HLS HD Directo`,
+                    url: m3u8,
+                    behaviorHints: {
+                      notWebReady: false
+                    }
+                  };
                 }
-              };
-            }).catch(() => null)
+              }
+
+              if (vidhideUrl) {
+                const m3u8 = await extractVidhideM3U8(vidhideUrl, hostUrl).catch(() => null);
+                if (m3u8) {
+                  return {
+                    name: 'PelisPedia',
+                    title: `[PelisPedia] ${langText}\nVidhide • ⚡ HLS CDN Directo`,
+                    url: m3u8,
+                    behaviorHints: {
+                      notWebReady: false
+                    }
+                  };
+                }
+              }
+
+              return null;
+            })()
           );
         }
       }

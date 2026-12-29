@@ -189,7 +189,37 @@ app.get('/health', (req, res) => {
   });
 });
 
-// --- PROXY HLS INTELIGENTE (Repara segmentos ofuscados de TikTok CDN/Vidhide) ---
+// --- PROXY HLS INTELIGENTE (Soporta Vidhigh fMP4 .woff/.woff2 y Vidhide TikTok CDN) ---
+const HLS_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+async function fetchHlsPlaylist(url) {
+  let upstream = null;
+  try {
+    upstream = await fetch(url, {
+      headers: {
+        'User-Agent': HLS_UA,
+        'Referer': 'https://vidhigh-player.com/'
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+  } catch {
+    upstream = null;
+  }
+
+  if ((!upstream || !upstream.ok) && process.env.CLOUDFLARE_WORKER_URL) {
+    const workerBase = process.env.CLOUDFLARE_WORKER_URL.replace(/\/$/, '');
+    upstream = await fetch(`${workerBase}/?url=${encodeURIComponent(url)}`, {
+      headers: {
+        'User-Agent': HLS_UA,
+        'Referer': 'https://vidhigh-player.com/'
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+  }
+
+  return upstream;
+}
+
 app.get('/hls/master.m3u8', async (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).send('Falta parámetro url');
@@ -197,18 +227,25 @@ app.get('/hls/master.m3u8', async (req, res) => {
   const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
   const host = `${protocol}://${req.get('host')}`;
   try {
-    const upstream = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-      }
-    });
-    if (!upstream.ok) return res.status(upstream.status).send('Error upstream');
+    const upstream = await fetchHlsPlaylist(url);
+    if (!upstream || !upstream.ok) {
+      return res.status(upstream ? upstream.status : 502).send('Error upstream');
+    }
 
     const text = await upstream.text();
     const lines = text.split('\n');
     const rewritten = lines.map(line => {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) return line;
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        if (trimmed.startsWith('#EXT-X-MEDIA:') && trimmed.includes('URI="')) {
+          return line.replace(/URI="([^"]+)"/g, (_, uri) => {
+            const fullUrl = new URL(uri, url).href;
+            return `URI="${host}/hls/sub.m3u8?url=${encodeURIComponent(fullUrl)}"`;
+          });
+        }
+        return line;
+      }
       const fullUrl = new URL(trimmed, url).href;
       return `${host}/hls/sub.m3u8?url=${encodeURIComponent(fullUrl)}`;
     }).join('\n');
@@ -229,21 +266,36 @@ app.get('/hls/sub.m3u8', async (req, res) => {
   const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
   const host = `${protocol}://${req.get('host')}`;
   try {
-    const upstream = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-      }
-    });
-    if (!upstream.ok) return res.status(upstream.status).send('Error upstream');
+    const upstream = await fetchHlsPlaylist(url);
+    if (!upstream || !upstream.ok) {
+      return res.status(upstream ? upstream.status : 502).send('Error upstream');
+    }
 
     const text = await upstream.text();
+    const isFmp4 = text.includes('#EXT-X-MAP:') || /\.woff2?(\?|$)/m.test(text) || /\.m4s(\?|$)/m.test(text);
+    const workerBase = process.env.CLOUDFLARE_WORKER_URL ? process.env.CLOUDFLARE_WORKER_URL.replace(/\/$/, '') : null;
+
     const lines = text.split('\n');
-    const segHost = process.env.CLOUDFLARE_WORKER_URL ? process.env.CLOUDFLARE_WORKER_URL.replace(/\/$/, '') : host;
     const rewritten = lines.map(line => {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) return line;
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        if (trimmed.startsWith('#EXT-X-MAP:') && trimmed.includes('URI="')) {
+          return line.replace(/URI="([^"]+)"/g, (_, uri) => {
+            const fullUrl = new URL(uri, url).href;
+            const targetBase = workerBase ? `${workerBase}/init.mp4` : `${host}/hls/seg.mp4`;
+            return `URI="${targetBase}?url=${encodeURIComponent(fullUrl)}"`;
+          });
+        }
+        return line;
+      }
       const fullUrl = new URL(trimmed, url).href;
-      return `${segHost}/hls/seg.ts?url=${encodeURIComponent(fullUrl)}`;
+      if (isFmp4) {
+        const targetBase = workerBase ? `${workerBase}/seg.m4s` : `${host}/hls/seg.m4s`;
+        return `${targetBase}?url=${encodeURIComponent(fullUrl)}`;
+      }
+      const targetBase = workerBase ? `${workerBase}/hls/seg.ts` : `${host}/hls/seg.ts`;
+      return `${targetBase}?url=${encodeURIComponent(fullUrl)}`;
     }).join('\n');
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -255,14 +307,16 @@ app.get('/hls/sub.m3u8', async (req, res) => {
   }
 });
 
-app.get('/hls/seg.ts', async (req, res) => {
+app.get('/hls/seg.:ext', async (req, res) => {
   const { url } = req.query;
+  const { ext } = req.params;
   if (!url) return res.status(400).send('Falta parámetro url');
 
   try {
     const upstream = await fetch(url, {
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        'User-Agent': HLS_UA,
+        'Referer': 'https://vidhigh-player.com/'
       }
     });
     if (!upstream.ok) return res.status(upstream.status).send('Error upstream segment');
@@ -275,7 +329,8 @@ app.get('/hls/seg.ts', async (req, res) => {
       buf = buf.subarray(70);
     }
 
-    res.setHeader('Content-Type', 'video/mp2t');
+    const contentType = (ext === 'm4s' || ext === 'mp4') ? 'video/mp4' : 'video/mp2t';
+    res.setHeader('Content-Type', contentType);
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Content-Length', buf.length);
     res.end(buf);
