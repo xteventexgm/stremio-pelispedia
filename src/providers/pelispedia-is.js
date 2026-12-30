@@ -204,13 +204,29 @@ async function getStreams({ type, imdbId, title, year, season, episode, spanishT
           if (!linkMatch || !linkMatch[1].includes(targetTypePath)) continue;
 
           const titleMatch = art[1].match(/<h2 class="entry-title">([^<]+)<\/h2>/i) || art[1].match(/alt="([^"]+)"/i);
+          const yearMatch = art[1].match(/<span class="year">(\d{4})<\/span>/i);
           const postMatch = art[0].match(/id="post-(\d+)"/i) || art[1].match(/post-(\d+)/i);
           const candTitle = titleMatch ? decodeEntities(titleMatch[1]).trim() : '';
-          const score = scoreArticle(candTitle, targetNorms);
+          const candYear = yearMatch ? parseInt(yearMatch[1], 10) : null;
+
+          // Validar año para evitar remakes/secuelas o películas homónimas de otro año
+          if (year && candYear && Math.abs(candYear - year) > 1) {
+            continue;
+          }
+
+          let score = scoreArticle(candTitle, targetNorms);
+          if (score < 45) {
+            continue;
+          }
+
+          if (year && candYear && candYear === year) {
+            score += 15;
+          }
 
           candidates.push({
             link: linkMatch[1],
             title: candTitle,
+            year: candYear,
             postId: postMatch ? postMatch[1] : null,
             score
           });
@@ -249,7 +265,7 @@ async function getStreams({ type, imdbId, title, year, season, episode, spanishT
       return [];
     }
 
-    console.log(`[PelisPedia TV] Coincidencia: "${bestMatch.title}" (score=${Math.round(bestMatch.score)}) -> ${bestMatch.link}`);
+    console.log(`[PelisPedia TV] Coincidencia: "${bestMatch.title}" (${bestMatch.year || '?'}) (score=${Math.round(bestMatch.score)}) -> ${bestMatch.link}`);
 
     // 2. Resolver episodio si es serie
     let targetPageUrl = bestMatch.link;

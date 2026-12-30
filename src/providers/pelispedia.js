@@ -239,9 +239,11 @@ function unpackDeanEdwards(packed) {
 }
 
 /**
- * Extrae el enlace HLS (.m3u8 / master.txt) desde Vidhigh (vidhigh-player.com)
+ * Extrae los enlaces HLS desde Vidhigh (vidhigh-player.com):
+ *  - hls: fMP4 HLS v6 (1080p HD para PC/Móvil)
+ *  - tiktok: HLS v3 MPEG-TS (compatible con Smart TV / LG webOS antiguos, tras limpiar cabecera BMP de 58 bytes)
  */
-async function extractVidhighM3U8(embedUrl, hostUrl = '') {
+async function extractVidhighStreams(embedUrl, hostUrl = '') {
   let hostname = '';
   let slug = '';
   try {
@@ -309,9 +311,14 @@ async function extractVidhighM3U8(embedUrl, hostUrl = '') {
           const decrypted = vidhighCrypto.decrypt(tracking, mirrorHost);
           const data = JSON.parse(decrypted);
           const rawHls = (data && data.stream && (data.stream.hls || data.stream.hls_alt)) || null;
-          if (rawHls) {
-            console.log(`[PelisPedia Vidhigh] Stream HLS obtenido desde ${mirrorHost}`);
-            return hostUrl ? `${hostUrl}/hls/master.m3u8?url=${encodeURIComponent(rawHls)}` : rawHls;
+          const rawTiktok = (data && data.stream && (data.stream.tiktok || data.stream.tiktok_alt)) || null;
+          if (rawHls || rawTiktok) {
+            console.log(`[PelisPedia Vidhigh] Streams obtenidos desde ${mirrorHost} (hls=${!!rawHls}, tiktok=${!!rawTiktok})`);
+            return {
+              hls: rawHls ? (hostUrl ? `${hostUrl}/hls/master.m3u8?url=${encodeURIComponent(rawHls)}` : rawHls) : null,
+              tiktok: rawTiktok ? (hostUrl ? `${hostUrl}/hls/master.m3u8?url=${encodeURIComponent(rawTiktok)}` : rawTiktok) : null,
+              isLegacyVidhide: false
+            };
           }
         } catch (err) {
           console.warn(`[PelisPedia Vidhigh] Error descifrando respuesta de ${mirrorHost}:`, err.message);
@@ -330,7 +337,10 @@ async function extractVidhighM3U8(embedUrl, hostUrl = '') {
   // Fallback legado: slugs de 12 caracteres alfanuméricos pueden existir aún en mirrors de Vidhide (ej. Victorious)
   if (/^[a-zA-Z0-9]{12}$/.test(slug)) {
     console.log(`[PelisPedia Vidhigh] Sin resultado en Vidhigh para "${slug}", intentando fallback legado Vidhide...`);
-    return extractVidhideM3U8(`https://callistanise.com/embed/${slug}`, hostUrl);
+    const legacyUrl = await extractVidhideM3U8(`https://callistanise.com/embed/${slug}`, hostUrl);
+    if (legacyUrl) {
+      return { hls: legacyUrl, tiktok: null, isLegacyVidhide: true };
+    }
   }
 
   return null;
@@ -444,14 +454,28 @@ async function extractDirectEmbed69Streams(html, hostUrl) {
   const vidhighUrl = serverMatches.find(u => u.includes('vidhigh'));
   if (vidhighUrl) {
     console.log(`[PelisPedia] Enlace Vidhigh extraído de embed69: ${vidhighUrl}`);
-    const m3u8 = await extractVidhighM3U8(vidhighUrl, hostUrl);
-    if (m3u8) {
-      return [{
-        name: 'PelisPedia',
-        title: `[PelisPedia] Español Latino\nVidhigh • ⚡ 1080p HD (PC/Móvil)`,
-        url: m3u8,
-        behaviorHints: { notWebReady: false }
-      }];
+    const extracted = await extractVidhighStreams(vidhighUrl, hostUrl);
+    if (extracted) {
+      const out = [];
+      if (extracted.hls) {
+        out.push({
+          name: 'PelisPedia',
+          title: extracted.isLegacyVidhide
+            ? `[PelisPedia] Español Latino\nVidhide • ⚡ HLS CDN Directo`
+            : `[PelisPedia] Español Latino\nVidhigh • ⚡ 1080p HD (PC/Móvil)`,
+          url: extracted.hls,
+          behaviorHints: { notWebReady: false }
+        });
+      }
+      if (extracted.tiktok) {
+        out.push({
+          name: 'PelisPedia TV',
+          title: `[PelisPedia .mov TV] Español Latino\nVidhigh • 📺 HLS v3 (.ts) para webOS`,
+          url: extracted.tiktok,
+          behaviorHints: { notWebReady: false }
+        });
+      }
+      if (out.length > 0) return out;
     }
   }
 
@@ -555,35 +579,46 @@ async function getStreams({ type, imdbId, title, year, season, episode }, hostUr
         if (vidhighUrl || vidhideUrl) {
           streamPromises.push(
             (async () => {
+              const groupStreams = [];
               if (vidhighUrl) {
-                const m3u8 = await extractVidhighM3U8(vidhighUrl, hostUrl).catch(() => null);
-                if (m3u8) {
-                  return {
-                    name: 'PelisPedia',
-                    title: `[PelisPedia] ${langText}\nVidhigh • ⚡ 1080p HD (PC/Móvil)`,
-                    url: m3u8,
-                    behaviorHints: {
-                      notWebReady: false
-                    }
-                  };
+                const extracted = await extractVidhighStreams(vidhighUrl, hostUrl).catch(() => null);
+                if (extracted) {
+                  if (extracted.hls) {
+                    groupStreams.push({
+                      name: 'PelisPedia',
+                      title: extracted.isLegacyVidhide
+                        ? `[PelisPedia] ${langText}\nVidhide • ⚡ HLS CDN Directo`
+                        : `[PelisPedia] ${langText}\nVidhigh • ⚡ 1080p HD (PC/Móvil)`,
+                      url: extracted.hls,
+                      behaviorHints: { notWebReady: false }
+                    });
+                  }
+                  if (extracted.tiktok) {
+                    groupStreams.push({
+                      name: 'PelisPedia TV',
+                      title: `[PelisPedia .mov TV] ${langText}\nVidhigh • 📺 HLS v3 (.ts) para webOS`,
+                      url: extracted.tiktok,
+                      behaviorHints: { notWebReady: false }
+                    });
+                  }
                 }
               }
+
+              if (groupStreams.length > 0) return groupStreams;
 
               if (vidhideUrl) {
                 const m3u8 = await extractVidhideM3U8(vidhideUrl, hostUrl).catch(() => null);
                 if (m3u8) {
-                  return {
+                  return [{
                     name: 'PelisPedia',
                     title: `[PelisPedia] ${langText}\nVidhide • ⚡ HLS CDN Directo`,
                     url: m3u8,
-                    behaviorHints: {
-                      notWebReady: false
-                    }
-                  };
+                    behaviorHints: { notWebReady: false }
+                  }];
                 }
               }
 
-              return null;
+              return [];
             })()
           );
         }
@@ -595,7 +630,11 @@ async function getStreams({ type, imdbId, title, year, season, episode }, hostUr
 
     for (const r of results) {
       if (r.status === 'fulfilled' && r.value) {
-        streams.push(r.value);
+        if (Array.isArray(r.value)) {
+          streams.push(...r.value);
+        } else {
+          streams.push(r.value);
+        }
       }
     }
 

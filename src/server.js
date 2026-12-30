@@ -356,6 +356,14 @@ app.get('/hls/seg.:ext', async (req, res) => {
     // Si tiene la firma PNG falsa (\x89PNG), recortar los 70 bytes de cabecera
     if (buf.length > 70 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
       buf = buf.subarray(70);
+    } else if (buf.length > 58 && buf[0] === 0x42 && buf[1] === 0x4d) {
+      // Si tiene la firma BMP falsa (BM de Vidhigh/TikTok CDN), recortar hasta el sync byte MPEG-TS (0x47 cada 188 bytes)
+      for (let i = 54; i < Math.min(buf.length - 188, 256); i++) {
+        if (buf[i] === 0x47 && buf[i + 188] === 0x47) {
+          buf = buf.subarray(i);
+          break;
+        }
+      }
     }
 
     const contentType = (ext === 'm4s' || ext === 'mp4') ? 'video/mp4' : 'video/mp2t';
