@@ -1,9 +1,11 @@
 const pelispedia = require('./pelispedia');
+const pelispediaIs = require('./pelispedia-is');
 // const pelismaster = require('./pelismaster'); // Desactivado temporalmente para pruebas de rendimiento
 
-// Lista de proveedores activos
+// Lista de proveedores activos (HD Vidhigh primero, luego Smart TV / webOS HLS v3 .ts)
 const providers = [
-  pelispedia
+  pelispedia,
+  pelispediaIs
 ];
 
 /**
@@ -32,5 +34,6 @@ async function getStreamsFromAll(meta, hostUrl = '') {
 module.exports = {
   providers,
   getStreamsFromAll,
-  pelispedia
+  pelispedia,
+  pelispediaIs
 };

@@ -448,7 +448,7 @@ async function extractDirectEmbed69Streams(html, hostUrl) {
     if (m3u8) {
       return [{
         name: 'PelisPedia',
-        title: `[PelisPedia] Español Latino\nVidhigh • ⚡ HLS HD Directo`,
+        title: `[PelisPedia] Español Latino\nVidhigh • ⚡ 1080p HD (PC/Móvil)`,
         url: m3u8,
         behaviorHints: { notWebReady: false }
       }];
@@ -560,7 +560,7 @@ async function getStreams({ type, imdbId, title, year, season, episode }, hostUr
                 if (m3u8) {
                   return {
                     name: 'PelisPedia',
-                    title: `[PelisPedia] ${langText}\nVidhigh • ⚡ HLS HD Directo`,
+                    title: `[PelisPedia] ${langText}\nVidhigh • ⚡ 1080p HD (PC/Móvil)`,
                     url: m3u8,
                     behaviorHints: {
                       notWebReady: false

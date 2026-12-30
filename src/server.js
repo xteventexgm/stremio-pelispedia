@@ -189,10 +189,23 @@ app.get('/health', (req, res) => {
   });
 });
 
-// --- PROXY HLS INTELIGENTE (Soporta Vidhigh fMP4 .woff/.woff2 y Vidhide TikTok CDN) ---
+// --- PROXY HLS INTELIGENTE (Soporta Vidhigh fMP4 .woff/.woff2, Fastream HLS v3 .ts para Smart TV/webOS y Vidhide TikTok CDN) ---
 const HLS_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
-async function fetchHlsPlaylist(url) {
+async function fetchHlsPlaylist(url, preferWorker = false) {
+  const workerBase = process.env.CLOUDFLARE_WORKER_URL
+    ? process.env.CLOUDFLARE_WORKER_URL.replace(/\/$/, '')
+    : null;
+
+  if (preferWorker && workerBase) {
+    return fetch(`${workerBase}/?url=${encodeURIComponent(url)}`, {
+      headers: {
+        'User-Agent': HLS_UA
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+  }
+
   let upstream = null;
   try {
     upstream = await fetch(url, {
@@ -206,8 +219,7 @@ async function fetchHlsPlaylist(url) {
     upstream = null;
   }
 
-  if ((!upstream || !upstream.ok) && process.env.CLOUDFLARE_WORKER_URL) {
-    const workerBase = process.env.CLOUDFLARE_WORKER_URL.replace(/\/$/, '');
+  if ((!upstream || !upstream.ok) && workerBase) {
     upstream = await fetch(`${workerBase}/?url=${encodeURIComponent(url)}`, {
       headers: {
         'User-Agent': HLS_UA,
@@ -221,34 +233,45 @@ async function fetchHlsPlaylist(url) {
 }
 
 app.get('/hls/master.m3u8', async (req, res) => {
-  const { url } = req.query;
+  const { url, mode } = req.query;
   if (!url) return res.status(400).send('Falta parámetro url');
 
+  const isTsMode = mode === 'ts';
+  const modeSuffix = isTsMode ? '&mode=ts' : '';
   const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
   const host = `${protocol}://${req.get('host')}`;
   try {
-    const upstream = await fetchHlsPlaylist(url);
+    const upstream = await fetchHlsPlaylist(url, isTsMode);
     if (!upstream || !upstream.ok) {
       return res.status(upstream ? upstream.status : 502).send('Error upstream');
     }
 
     const text = await upstream.text();
     const lines = text.split('\n');
-    const rewritten = lines.map(line => {
-      const trimmed = line.trim();
-      if (!trimmed) return line;
-      if (trimmed.startsWith('#')) {
-        if (trimmed.startsWith('#EXT-X-MEDIA:') && trimmed.includes('URI="')) {
-          return line.replace(/URI="([^"]+)"/g, (_, uri) => {
-            const fullUrl = new URL(uri, url).href;
-            return `URI="${host}/hls/sub.m3u8?url=${encodeURIComponent(fullUrl)}"`;
-          });
+    const rewritten = lines
+      .map(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return null;
+        if (trimmed.startsWith('#')) {
+          if (trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) {
+            return null;
+          }
+          if (trimmed.startsWith('#EXT-X-STREAM-INF:')) {
+            return trimmed.replace(/,VIDEO-RANGE=[^,\r\n]+/gi, '');
+          }
+          if (trimmed.startsWith('#EXT-X-MEDIA:') && trimmed.includes('URI="')) {
+            return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => {
+              const fullUrl = new URL(uri, url).href;
+              return `URI="${host}/hls/sub.m3u8?url=${encodeURIComponent(fullUrl)}${modeSuffix}"`;
+            });
+          }
+          return trimmed;
         }
-        return line;
-      }
-      const fullUrl = new URL(trimmed, url).href;
-      return `${host}/hls/sub.m3u8?url=${encodeURIComponent(fullUrl)}`;
-    }).join('\n');
+        const fullUrl = new URL(trimmed, url).href;
+        return `${host}/hls/sub.m3u8?url=${encodeURIComponent(fullUrl)}${modeSuffix}`;
+      })
+      .filter(Boolean)
+      .join('\n');
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -260,19 +283,20 @@ app.get('/hls/master.m3u8', async (req, res) => {
 });
 
 app.get('/hls/sub.m3u8', async (req, res) => {
-  const { url } = req.query;
+  const { url, mode } = req.query;
   if (!url) return res.status(400).send('Falta parámetro url');
 
+  const isTsMode = mode === 'ts';
   const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
   const host = `${protocol}://${req.get('host')}`;
   try {
-    const upstream = await fetchHlsPlaylist(url);
+    const upstream = await fetchHlsPlaylist(url, isTsMode);
     if (!upstream || !upstream.ok) {
       return res.status(upstream ? upstream.status : 502).send('Error upstream');
     }
 
     const text = await upstream.text();
-    const isFmp4 = text.includes('#EXT-X-MAP:') || /\.woff2?(\?|$)/m.test(text) || /\.m4s(\?|$)/m.test(text);
+    const isFmp4 = !isTsMode && (text.includes('#EXT-X-MAP:') || /\.woff2?(\?|$)/m.test(text) || /\.m4s(\?|$)/m.test(text));
     const workerBase = process.env.CLOUDFLARE_WORKER_URL ? process.env.CLOUDFLARE_WORKER_URL.replace(/\/$/, '') : null;
 
     const lines = text.split('\n');
@@ -290,6 +314,11 @@ app.get('/hls/sub.m3u8', async (req, res) => {
         return line;
       }
       const fullUrl = new URL(trimmed, url).href;
+      if (isTsMode) {
+        // Fastream MPEG-TS: usar /seg.ts (handler por defecto del Worker con 200 video/MP2T)
+        const targetBase = workerBase ? `${workerBase}/seg.ts` : `${host}/hls/seg.ts`;
+        return `${targetBase}?url=${encodeURIComponent(fullUrl)}`;
+      }
       if (isFmp4) {
         const targetBase = workerBase ? `${workerBase}/seg.m4s` : `${host}/hls/seg.m4s`;
         return `${targetBase}?url=${encodeURIComponent(fullUrl)}`;
